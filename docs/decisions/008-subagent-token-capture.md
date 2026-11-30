@@ -30,3 +30,7 @@ applied to the main turn, since a multi-step tool-use turn also issues several b
 - The `subagents/` path is not a public contract — if Claude Code changes it, subagent capture silently stops while main-turn capture is unaffected.
 - Nested subagents (subagents that themselves launch Agent tool calls) are not captured.
 - Filename collisions within the same millisecond in one process are resolved by a process-global counter appended to the filename (`{timestamp}-{pid}-{counter}.json`).
+
+## Superseded in part by ADR-019
+
+Calls are no longer summed per model: `collectCalls` dedupes by `message.id` exactly as described here, then writes one entry per call.

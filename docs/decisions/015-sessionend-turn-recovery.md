@@ -30,3 +30,8 @@ is introduced.
 
 - Pre-existing, not introduced here: `capture()`'s own turn-window scan could, in a narrow race (interrupt immediately followed by a re-prompt before the transcript settles), pick
   a slightly different boundary than catch-up's clean segmentation for the same turn — causing a double-count rather than a loss in that edge case.
+
+## Superseded in part by ADR-019
+
+Catch-up re-sends **calls**, not turns: every call keeps its own `entryId`, so dedup no longer depends on catch-up and `capture()` bounding a turn identically — only on both
+reading the call. The turn segmentation stays to decide which calls a capture reads.

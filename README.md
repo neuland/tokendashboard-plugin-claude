@@ -110,9 +110,9 @@ Four hooks are registered in `~/.claude/settings.json`:
 | Hook           | Purpose                                                                                    |
 |----------------|---------------------------------------------------------------------------------------------|
 | `SessionStart` | Flushes the queue (catches unclean shutdowns) and checks for plugin/price updates           |
-| `Stop`         | Reads the main transcript after each turn and writes a usage entry to the local queue        |
-| `SubagentStop` | Reads a completed subagent's own transcript and writes its usage entry to the local queue    |
-| `SessionEnd`   | Re-aggregates any trailing turns the `Stop` hook missed, then flushes the queue to the API endpoint |
+| `Stop`         | Reads the main transcript after each turn and writes one usage entry per API call to the local queue |
+| `SubagentStop` | Reads a completed subagent's own transcript and writes one usage entry per API call to the local queue |
+| `SessionEnd`   | Re-reads any trailing turns the `Stop` hook missed, then flushes the queue to the API endpoint |
 
 The payload sent to the endpoint:
 

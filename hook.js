@@ -175,25 +175,26 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = TIMEOUT_MS) {
   }
 }
 
-// --- Usage aggregation ---
+// --- Usage per API call ---
 
-// A turn makes multiple billed API calls, each written to the transcript several times
-// as streaming artifacts sharing one `message.id` (output_tokens grows until the final
-// artifact) — dedupe by `message.id` (last wins) BEFORE summing per model, or raw-line
-// summing double-counts input/cache totals by the snapshot count.
+// One entry per billed API call (ADR-019): the API bills each call on its own — a prompt
+// length tier applies to one call's input, not to a turn — so the plugin sends calls, not
+// sums, and needs no threshold of its own.
 //
-// The final call's last artifact can persist non-finalized (`stop_reason === null`,
-// stale `output_tokens`). If `finalizedUsage` is supplied (authoritative usage of the
-// final call), it replaces the last message's usage iff that message is non-finalized.
+// A call is written to the transcript several times as streaming artifacts sharing one
+// `message.id` (output_tokens grows until the final artifact) — dedupe by `message.id`,
+// the last artifact wins. A call that is still non-finalized when captured is sent again
+// by the SessionEnd catch-up under the same entry_id; the backend keeps the larger value.
 //
 // The advisor (`/advisor`) runs server-side inside one main-agent API call, billed to its
 // own model but absent from the flat `message.usage` — its tokens live only in
-// `message.usage.iterations[]` as `advisor_message` entries with their own `model`,
-// so we walk `iterations` and attribute each to its model (see ADR-011).
+// `message.usage.iterations[]` as `advisor_message` entries with their own `model` (see
+// ADR-011). Each becomes a call of its own, keyed `<message.id>#advisor<n>` with n
+// counting the advisor iterations only: iterations carry no id of their own, and their
+// order is the same in every artifact of the call.
 //
-// Returns Map<model, { usage, timestamp, ids }>; ids are the deduped message.ids that
-// contributed, used to build the deterministic idempotency key.
-function aggregateUsage(lines, startIdx = 0, finalizedUsage = null) {
+// Returns [{ callKey, model, usage, timestamp }] in transcript order.
+function collectCalls(lines, startIdx = 0) {
   const byId = new Map();
   for (let i = startIdx; i < lines.length; i++) {
     try {
@@ -201,81 +202,114 @@ function aggregateUsage(lines, startIdx = 0, finalizedUsage = null) {
       if (!isCountableAssistant(entry)) {
         continue;
       }
+      // A later artifact replaces the earlier one but keeps the call's first position.
       byId.set(entry.message.id, entry);
     } catch {
       continue;
     }
   }
 
-  // The chronologically final call is the last-inserted message.id (a new id appears
-  // only after the previous call's first artifact).
-  let lastId = null;
-  for (const id of byId.keys()) {
-    lastId = id;
-  }
-
-  const byModel = new Map();
-  const accFor = model => {
-    let acc = byModel.get(model);
-    if (!acc) {
-      acc = {
-        usage: {
-          input_tokens: 0,
-          output_tokens: 0,
-          cache_creation_input_tokens: 0,
-          cache_read_input_tokens: 0,
-          ephemeral_5m_input_tokens: 0,
-          ephemeral_1h_input_tokens: 0,
-        },
-        timestamp: null,
-        ids: [],
-      };
-      byModel.set(model, acc);
-    }
-    return acc;
-  };
-  const addUsage = (acc, u, timestamp, id) => {
-    acc.usage.input_tokens += u.input_tokens ?? 0;
-    acc.usage.output_tokens += u.output_tokens ?? 0;
-    acc.usage.cache_creation_input_tokens += u.cache_creation_input_tokens ?? 0;
-    acc.usage.cache_read_input_tokens += u.cache_read_input_tokens ?? 0;
-    // Per-TTL cache-write breakdown, flattened as siblings rather than nested (ADR-014).
-    acc.usage.ephemeral_5m_input_tokens += u.cache_creation?.ephemeral_5m_input_tokens ?? 0;
-    acc.usage.ephemeral_1h_input_tokens += u.cache_creation?.ephemeral_1h_input_tokens ?? 0;
-    acc.timestamp = timestamp ?? acc.timestamp;
-    acc.ids.push(id);
-  };
-
+  const calls = [];
   for (const [id, entry] of byId) {
-    const stale = entry.message.stop_reason === null;
-    const u = (finalizedUsage && id === lastId && stale) ? finalizedUsage : entry.message.usage;
-    addUsage(accFor(entry.message.model), u, entry.timestamp, id);
-
-    // Read from the entry's own usage, not the possibly-substituted finalizedUsage
-    // (a flat repair value with no iterations). Attributing to the parent message.id
-    // keeps entryId stable — a different model namespaces the id set.
-    for (const it of entry.message.usage.iterations ?? []) {
+    const usage = entry.message.usage;
+    calls.push(callOf(id, entry.message.model, usage, entry.timestamp));
+    let advisorCount = 0;
+    for (const it of usage.iterations ?? []) {
       if (it.type === 'advisor_message' && it.model) {
-        addUsage(accFor(it.model), it, entry.timestamp, id);
+        calls.push(callOf(`${id}#advisor${advisorCount}`, it.model, it, entry.timestamp));
+        advisorCount++;
       }
     }
   }
-  return byModel;
+  return calls;
 }
 
-// Deterministic idempotency key: the same turn re-captured produces the identical key,
-// so the endpoint can drop duplicates. Sorted so ordering can never affect the hash.
-function entryId(sessionId, model, ids) {
-  const key = `${sessionId}|${model}|${[...ids].sort().join(',')}`;
-  return crypto.createHash('sha1').update(key).digest('hex');
+// Flattens the per-lifetime cache-write breakdown into siblings of
+// cache_creation_input_tokens (ADR-014); absent parts count as 0.
+function callOf(callKey, model, u, timestamp) {
+  return {
+    callKey,
+    model,
+    usage: {
+      input_tokens: u.input_tokens ?? 0,
+      output_tokens: u.output_tokens ?? 0,
+      cache_creation_input_tokens: u.cache_creation_input_tokens ?? 0,
+      cache_read_input_tokens: u.cache_read_input_tokens ?? 0,
+      ephemeral_5m_input_tokens: u.cache_creation?.ephemeral_5m_input_tokens ?? 0,
+      ephemeral_1h_input_tokens: u.cache_creation?.ephemeral_1h_input_tokens ?? 0,
+    },
+    timestamp: timestamp ?? null,
+  };
 }
 
-// Aggregate `lines` from `startIdx` and write one queue entry per model. Shared by the
-// Stop and SubagentStop paths so entry shape and idempotency-key derivation stay identical.
-function writeAggregatedEntries(sessionId, lines, startIdx = 0) {
-  for (const [model, { usage, timestamp, ids }] of aggregateUsage(lines, startIdx)) {
+// --- Prompt suggestions (ADR-020) ---
+//
+// After a main turn ends with `end_turn`, Claude Code makes one more API call of the same
+// model to suggest the user's next prompt. It never appears in the transcript. It reads the
+// whole context E (the turn's last call) just cached and caches E's output for 1h, so the
+// next turn's first call N reads exactly that much more from the cache:
+//   N.cache_read == E.cache_read + E.cache_creation + E.output  → a suggestion ran
+// Anything else (no suggestion, cache expired, model change, compaction, no next call yet)
+// is skipped. Input and output tokens are not in the transcript: the input is constant,
+// the output is a typical value, both measured with Claude Code's OpenTelemetry events.
+const PROMPT_SUGGESTION_INPUT_TOKENS = 506;
+const PROMPT_SUGGESTION_OUTPUT_TOKENS = 20;
+
+function parseOrNull(line) {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
+// The suggestion call made between the turn starting at `originIdx` and the one before it,
+// or null. `lines` is the whole transcript: E lies before the origin, N after it.
+function collectSuggestionCall(lines, originIdx) {
+  let before = null;
+  for (let i = originIdx - 1; i >= 0 && !before; i--) {
+    const entry = parseOrNull(lines[i]);
+    before = isCountableAssistant(entry) ? entry : null;
+  }
+  let next = null;
+  for (let i = originIdx; i < lines.length && !next; i++) {
+    const entry = parseOrNull(lines[i]);
+    next = isCountableAssistant(entry) ? entry : null;
+  }
+  if (!before || !next || before.message.stop_reason !== 'end_turn' || before.message.model !== next.message.model) {
+    return null;
+  }
+
+  const e = before.message.usage;
+  const contextTokens = (e.cache_read_input_tokens ?? 0) + (e.cache_creation_input_tokens ?? 0);
+  const outputTokens = e.output_tokens ?? 0;
+  // Without output tokens a suggestion and none would read the same cache — undecidable.
+  if (outputTokens === 0 || next.message.usage.cache_read_input_tokens !== contextTokens + outputTokens) {
+    return null;
+  }
+  return callOf(`${before.message.id}#suggestion`, before.message.model, {
+    input_tokens: PROMPT_SUGGESTION_INPUT_TOKENS,
+    output_tokens: PROMPT_SUGGESTION_OUTPUT_TOKENS,
+    cache_read_input_tokens: contextTokens,
+    cache_creation_input_tokens: outputTokens,
+    cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: outputTokens },
+  }, before.timestamp);
+}
+
+// Deterministic idempotency key of one API call: capture, catch-up and SubagentStop derive
+// the identical key for the same call, so the endpoint drops duplicates. The `call|` prefix
+// keeps it apart from every per-turn key sent up to 0.8.1 (ADR-019).
+function entryId(sessionId, callKey) {
+  return crypto.createHash('sha1').update(`call|${sessionId}|${callKey}`).digest('hex');
+}
+
+// Write one queue entry per API call in `lines` from `startIdx` (ADR-019). Shared by the
+// Stop, catch-up and SubagentStop paths so entry shape and idempotency key stay identical.
+// `extraCalls` (a prompt suggestion, ADR-020) are written before them.
+function writeCallEntries(sessionId, lines, startIdx = 0, extraCalls = []) {
+  for (const { callKey, model, usage, timestamp } of [...extraCalls, ...collectCalls(lines, startIdx)]) {
     writeEntry({
-      entry_id: entryId(sessionId, model, ids),
+      entry_id: entryId(sessionId, callKey),
       timestamp: timestamp ?? new Date().toISOString(),
       session_id: sessionId,
       model,
@@ -312,8 +346,8 @@ function isTerminalStop(stopReason) {
   return TERMINAL_STOP_REASONS.has(stopReason);
 }
 
-// An assistant entry `aggregateUsage` will actually count. Shared with the finalization
-// scans below — otherwise a poll could return early on an entry aggregation then drops
+// An assistant entry `collectCalls` will actually count. Shared with the finalization
+// scans below — otherwise a poll could return early on an entry collectCalls then drops
 // (e.g. terminal but missing message.id), losing the turn (ADR-013).
 function isCountableAssistant(entry) {
   return entry?.type === 'assistant'
@@ -324,7 +358,7 @@ function isCountableAssistant(entry) {
 
 // A `type: 'user'` entry that is the human's real prompt (not a tool_result, also
 // `type: 'user'`). Shared by capture()'s backward scan and SessionEnd catch-up (ADR-015) —
-// a diverging definition would drift catch-up's entryId from Stop's, defeating dedup.
+// both must read the same turns, or a call one of them reads is missed by the other.
 function isTurnOriginEntry(entry) {
   if (entry?.type !== 'user') {
     return false;
@@ -419,16 +453,18 @@ async function capture(hookData) {
     }
   }
 
-  writeAggregatedEntries(sessionId, lines, turnOriginIdx);
+  // The previous turn's prompt suggestion is decidable only now that this turn has a call.
+  const suggestion = collectSuggestionCall(lines, turnOriginIdx);
+  writeCallEntries(sessionId, lines, turnOriginIdx, suggestion ? [suggestion] : []);
 }
 
-// --- Catch-up (SessionEnd re-aggregation) ---
+// --- Catch-up (SessionEnd re-capture) ---
 //
 // `Stop` never fires on a user interrupt or a denied tool permission, so an aborted
-// turn's tokens never reach capture() at all. At SessionEnd, before flushing, re-aggregate
-// the transcript's trailing turns and (re-)write an entry for each — a turn Stop already
+// turn's tokens never reach capture() at all. At SessionEnd, before flushing, re-read
+// the transcript's trailing turns and (re-)write an entry per call — a call Stop already
 // captured produces the IDENTICAL entryId, so the server's existing dedup no-ops the
-// resend; turns that never got a Stop event are queued for the first time (ADR-015).
+// resend; calls that never got a Stop event are queued for the first time (ADR-015).
 
 // Segment `lines` into turn-origin boundaries, restricted to entries whose own sessionId
 // matches (defensive against a transcript ever spanning two sessions).
@@ -468,7 +504,8 @@ async function catchUpCapture(hookData) {
   for (let t = 0; t < origins.length; t++) {
     const start = origins[t];
     const end = t + 1 < origins.length ? origins[t + 1] : lines.length;
-    writeAggregatedEntries(sessionId, lines.slice(start, end), 0);
+    const suggestion = collectSuggestionCall(lines, start);
+    writeCallEntries(sessionId, lines.slice(start, end), 0, suggestion ? [suggestion] : []);
   }
 }
 
@@ -490,7 +527,7 @@ async function captureSubagent(hookData) {
     return;
   }
 
-  writeAggregatedEntries(sessionId, lines);
+  writeCallEntries(sessionId, lines);
 }
 
 // Poll until the chronologically last countable assistant entry reaches a TERMINAL
@@ -890,8 +927,10 @@ module.exports = {
   acquireLock,
   releaseLock,
   isProcessAlive,
-  aggregateUsage,
+  collectCalls,
+  collectSuggestionCall,
   entryId,
+  writeCallEntries,
   capture,
   captureSubagent,
   readFinalizedLines,

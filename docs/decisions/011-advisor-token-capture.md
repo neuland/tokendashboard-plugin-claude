@@ -24,3 +24,8 @@ shared accumulator — in addition to the existing flat-totals handling for the 
   targeted extraction is the minimal correct fix.
 - **Detect the advisor via `server_tool_use`/`advisor_tool_result` blocks**: those confirm the advisor ran but carry no token figures.
 - **Key by the `advisorModel` field**: present whenever the advisor is enabled, regardless of whether it was actually consulted in that entry — not a reliable per-call signal.
+
+## Superseded in part by ADR-019
+
+Advisor usage is no longer summed per model into an accumulator: each `advisor_message` iteration is a call of its own (key `<message.id>#advisor<n>`), sent as its own
+entry. Unchanged: the iterations are still read from the transcript entry's own `usage`, and each is still booked to the iteration's own model, not the executor's.

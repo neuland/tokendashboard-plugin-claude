@@ -177,7 +177,7 @@ test('catchUpCapture', async t => {
       await hook.catchUpCapture(fullHookData);
 
       // then — turn 1's re-emitted entry_id matches the original Stop capture exactly,
-      // and there are exactly 2 entries (one per turn), not 1 merged aggregate
+      // and there are exactly 2 entries (one per call), not 1 merged aggregate
       const entries = readQueue(hook);
       assert.equal(entries.length, 2);
       const recapturedTurn1 = entries.find(e => e.usage.input_tokens === 100);
