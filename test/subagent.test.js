@@ -7,6 +7,9 @@ const path = require('path');
 
 const { inSandboxAsync, readQueue } = require('./helpers.js');
 
+// Queue file order is not call order; sort entries by their output tokens instead.
+const byOutput = entries => [...entries].sort((a, b) => a.usage.output_tokens - b.usage.output_tokens);
+
 // --- Fixtures ---
 
 const usage = (over = {}) => ({
@@ -43,7 +46,7 @@ function writeAgentTranscript(home, name, lines) {
 
 // --- captureSubagent ---
 
-test('captureSubagent queues one entry per model from the subagent transcript', async () => {
+test('captureSubagent queues one entry per call from the subagent transcript', async () => {
   await inSandboxAsync(async (hook, home) => {
     // given — a finalized subagent transcript with two billed calls
     const hookData = writeAgentTranscript(home, 'agent-a1', [
@@ -54,13 +57,12 @@ test('captureSubagent queues one entry per model from the subagent transcript', 
     // when
     await hook.captureSubagent(hookData);
 
-    // then — one entry, summed across both calls
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].model, 'claude-opus-4-8');
-    assert.equal(entries[0].usage.input_tokens, 100);
-    assert.equal(entries[0].usage.output_tokens, 12);
-    assert.equal(entries[0].session_id, 'sess-1');
+    // then — one entry per call, never summed (ADR-019)
+    const entries = byOutput(readQueue(hook));
+    assert.deepEqual(entries.map(e => [e.entry_id, e.model, e.usage.input_tokens, e.usage.output_tokens, e.session_id]), [
+      [hook.entryId('sess-1', 's1'), 'claude-opus-4-8', 40, 5, 'sess-1'],
+      [hook.entryId('sess-1', 's2'), 'claude-opus-4-8', 60, 7, 'sess-1'],
+    ]);
   });
 });
 
@@ -121,7 +123,7 @@ test('captureSubagent books advisor iterations to the advisor model (ADR-011)', 
     await hook.captureSubagent(hookData);
 
     // then — a Haiku entry (executor) and a separate Opus entry (advisor)
-    const entries = readQueue(hook);
+    const entries = byOutput(readQueue(hook));
     assert.equal(entries.length, 2);
     const [haiku, opus] = entries;
     assert.equal(haiku.model, 'claude-haiku-4-5');
@@ -197,10 +199,9 @@ test('captureSubagent waits for the FINAL call even when an earlier call is fina
       clearTimeout(timer);
     }
 
-    // then — final call's finalized output (3485) summed with c1 (173) = 3658, NOT 176
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].usage.output_tokens, 3658);
+    // then — the final call's finalized output (3485) beside c1 (173), NOT its stale 3
+    const entries = byOutput(readQueue(hook));
+    assert.deepEqual(entries.map(e => e.usage.output_tokens), [173, 3485]);
   });
 });
 
@@ -223,10 +224,9 @@ test('captureSubagent keeps polling when only a finalized tool_use call is on di
       clearTimeout(timer);
     }
 
-    // then — waited for the terminal call: 173 + 3485 = 3658, not 173 alone
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].usage.output_tokens, 3658);
+    // then — waited for the terminal call: both calls, not 173 alone
+    const entries = byOutput(readQueue(hook));
+    assert.deepEqual(entries.map(e => e.usage.output_tokens), [173, 3485]);
   });
 });
 
@@ -249,8 +249,8 @@ test('readFinalizedLines does not treat an absent stop_reason as terminal (findi
     }
 
     // then — polled past the absent-stop_reason snapshot; dedup-by-id yields the terminal 90
-    const agg = [...hook.aggregateUsage(lines, 0).values()];
-    assert.equal(agg[0].usage.output_tokens, 90);
+    const calls = hook.collectCalls(lines, 0);
+    assert.equal(calls[0].usage.output_tokens, 90);
   });
 });
 
@@ -273,10 +273,9 @@ test('readFinalizedLines does not treat pause_turn as terminal, then records the
       clearTimeout(timer);
     }
 
-    // then — waited past pause_turn for the terminal call: 12 + 3400 = 3412, not 12 alone
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].usage.output_tokens, 3412);
+    // then — waited past pause_turn for the terminal call: both calls, not 12 alone
+    const entries = byOutput(readQueue(hook));
+    assert.deepEqual(entries.map(e => e.usage.output_tokens), [12, 3400]);
   });
 });
 
@@ -292,7 +291,7 @@ test('readFinalizedLines treats refusal as terminal and returns before more outp
       fs.appendFileSync(p, subAssistant('c2', 'claude-opus-4-8', { output_tokens: 500 }, { stopReason: 'end_turn' }) + '\n');
     }, 120);
 
-    // when — a long delay so, if refusal were NOT terminal, the append would land and sum in
+    // when — a long delay so, if refusal were NOT terminal, the append would land too
     let lines;
     try {
       lines = await hook.readFinalizedLines(p, 15, 200);
@@ -301,15 +300,15 @@ test('readFinalizedLines treats refusal as terminal and returns before more outp
     }
 
     // then — returned on the refusal alone (out 90), before c2 (500) was ever written
-    const agg = [...hook.aggregateUsage(lines, 0).values()];
-    assert.equal(agg.length, 1);
-    assert.equal(agg[0].usage.output_tokens, 90);
+    const calls = hook.collectCalls(lines, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].usage.output_tokens, 90);
   });
 });
 
 test('readFinalizedLines does not return on a terminal entry that lacks message.id', async () => {
   await inSandboxAsync(async (hook, home) => {
-    // given — a terminal entry with usage + model but NO message.id (which aggregateUsage
+    // given — a terminal entry with usage + model but NO message.id (which collectCalls
     // would silently drop). The poll must not treat it as done and return early; the real
     // finalized line (with an id) lands shortly after.
     const p = path.join(home, 'agent-a1.jsonl');
@@ -327,10 +326,10 @@ test('readFinalizedLines does not return on a terminal entry that lacks message.
     }
 
     // then — polled past the id-less entry to the countable one (out 88); the id-less
-    // entry contributes nothing (aggregateUsage drops it)
-    const agg = [...hook.aggregateUsage(lines, 0).values()];
-    assert.equal(agg.length, 1);
-    assert.equal(agg[0].usage.output_tokens, 88);
+    // entry contributes nothing (collectCalls drops it)
+    const calls = hook.collectCalls(lines, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].usage.output_tokens, 88);
   });
 });
 

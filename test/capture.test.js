@@ -7,6 +7,9 @@ const path = require('path');
 
 const { inSandboxAsync, readQueue } = require('./helpers.js');
 
+// Queue file order is not call order; sort entries by their input tokens instead.
+const byInput = entries => [...entries].sort((a, b) => a.usage.input_tokens - b.usage.input_tokens);
+
 // --- Transcript fixture builders ---
 
 const usage = (over = {}) => ({
@@ -107,7 +110,7 @@ test('capture queues one entry for a simple single-step turn', async () => {
     const entries = readQueue(hook);
     assert.equal(entries.length, 1);
     assert.deepEqual(entries[0], {
-      entry_id: hook.entryId('sess-1', 'claude-opus-4-8', ['m1']),
+      entry_id: hook.entryId('sess-1', 'm1'),
       timestamp: '2026-06-22T10:00:00.000Z',
       session_id: 'sess-1',
       model: 'claude-opus-4-8',
@@ -137,7 +140,7 @@ test('capturing the same turn twice yields a stable entry_id (idempotency key)',
   });
 });
 
-test('capture sums all billed calls across a multi-step tool-use turn', async () => {
+test('capture queues one entry per billed call of a multi-step tool-use turn (ADR-019)', async () => {
   await inSandboxAsync(async (hook, home) => {
     // given — prompt, an intermediate tool call, a tool_result, then the final response
     const hookData = writeTranscript(home, 'sess-1', [
@@ -150,11 +153,12 @@ test('capture sums all billed calls across a multi-step tool-use turn', async ()
     // when
     await hook.capture(hookData);
 
-    // then — both billed calls summed into one per-model entry
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].usage.input_tokens, 300);
-    assert.equal(entries[0].usage.output_tokens, 50);
+    // then — one entry per call, never summed
+    const entries = byInput(readQueue(hook));
+    assert.deepEqual(entries.map(e => [e.entry_id, e.usage.input_tokens, e.usage.output_tokens]), [
+      [hook.entryId('sess-1', 'm1'), 100, 20],
+      [hook.entryId('sess-1', 'm2'), 200, 30],
+    ]);
   });
 });
 
@@ -194,11 +198,9 @@ test('capture emits only the main-turn entry, ignoring subagent transcripts on d
     // when
     await hook.capture(hookData);
 
-    // then — exactly one entry, the main turn (opus, summed); no haiku subagent entry
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].model, 'claude-opus-4-8');
-    assert.equal(entries[0].usage.input_tokens, 300);
+    // then — the main turn's two opus calls only; no haiku subagent entry
+    const entries = byInput(readQueue(hook));
+    assert.deepEqual(entries.map(e => [e.model, e.usage.input_tokens]), [['claude-opus-4-8', 100], ['claude-opus-4-8', 200]]);
   });
 });
 
@@ -226,11 +228,9 @@ test('capture polls and picks up the final assistant entry written after Stop fi
       clearTimeout(timer);
     }
 
-    // then — the late entry was captured and summed with the earlier billed call
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].usage.input_tokens, 300);
-    assert.equal(entries[0].usage.output_tokens, 50);
+    // then — the late call was captured beside the earlier one
+    const entries = byInput(readQueue(hook));
+    assert.deepEqual(entries.map(e => [e.usage.input_tokens, e.usage.output_tokens]), [[100, 20], [200, 30]]);
   });
 });
 
@@ -290,10 +290,9 @@ test('capture does not treat a trailing pause_turn as terminal, then records the
       clearTimeout(timer);
     }
 
-    // then — waited past pause_turn for the terminal call: 12 + 400 = 412, not 12 alone
-    const entries = readQueue(hook);
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].usage.output_tokens, 412);
+    // then — waited past pause_turn for the terminal call: both calls, not 12 alone
+    const entries = byInput(readQueue(hook));
+    assert.deepEqual(entries.map(e => e.usage.output_tokens), [12, 400]);
   });
 });
 

@@ -21,3 +21,7 @@ Two fields, `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`, are add
 
 - The ingest endpoint must tolerate the two additional keys (additive schema change, not enforced by the plugin).
 - Entries already queued before an upgrade lack the two fields and are sent unchanged; the endpoint must tolerate their absence on older entries.
+
+## Superseded in part by ADR-019
+
+Nothing is summed any more: each call's two TTL fields are flattened into its own entry, still defaulting to `0`.

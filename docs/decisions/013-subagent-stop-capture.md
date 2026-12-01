@@ -49,3 +49,8 @@ entry with `usage` + `model` + `message.id`) and `isTerminalStop` — an explici
 - Nested subagents remain uncaptured.
 - A re-fire before the subagent emits further billed messages could double-count (different message-id sets hash to different `entryId`s); requires a re-fire strictly before
   completion, treated as not occurring in practice.
+
+## Superseded in part by ADR-019
+
+Entries are written per call, keyed `entryId(sessionId, callKey)` instead of `entryId(session, model, ids)`. A re-fire therefore dedupes call by call, also before
+completion.
