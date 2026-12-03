@@ -12,9 +12,7 @@ const {
   formatTokens,
   formatAge,
   formatModelName,
-  normalizeUsedPct,
-  formatProgressBar,
-  formatPct,
+  contextTokensOf,
   formatPrice,
   dot,
   buildStatusLine,
@@ -246,14 +244,15 @@ test('formatModelName', () => {
   assert.equal(formatModelName(''), 'Unknown model');
 });
 
-test('normalizeUsedPct', () => {
-  // given / when / then
-  assert.equal(normalizeUsedPct(42), 42);
-  assert.equal(normalizeUsedPct(42.6), 43); // rounds
-  assert.equal(normalizeUsedPct(undefined), 0);
-  assert.equal(normalizeUsedPct('not-a-number'), 0);
-  assert.equal(normalizeUsedPct(-5), 0); // clamps low
-  assert.equal(normalizeUsedPct(150), 100); // clamps high
+test('contextTokensOf', () => {
+  // given / when / then — total_input_tokens as is; anything unusable is null (no segment)
+  assert.equal(contextTokensOf({ total_input_tokens: 182000, used_percentage: 18 }), 182000);
+  assert.equal(contextTokensOf({ total_input_tokens: 0 }), 0);
+  assert.equal(contextTokensOf({ used_percentage: 65 }), null); // a Claude Code without the field
+  assert.equal(contextTokensOf({ total_input_tokens: null }), null);
+  assert.equal(contextTokensOf({ total_input_tokens: '182000' }), null);
+  assert.equal(contextTokensOf({ total_input_tokens: -1 }), null);
+  assert.equal(contextTokensOf(undefined), null);
 });
 
 test('dot', () => {
@@ -261,24 +260,6 @@ test('dot', () => {
   assert.equal(dot('red'), '\x1b[31m●\x1b[0m');
   assert.equal(dot('blue'), '\x1b[34m●\x1b[0m');
   assert.equal(dot('none'), '\x1b[0m●\x1b[0m');
-});
-
-test('formatProgressBar', () => {
-  // given / when / then — 10 blocks total, no color (plain filled/empty blocks)
-  assert.equal(formatProgressBar(0), '░░░░░░░░░░');
-  assert.equal(formatProgressBar(100), '▓▓▓▓▓▓▓▓▓▓');
-  assert.equal(formatProgressBar(42), '▓▓▓▓░░░░░░'); // round(4.2) = 4 filled
-  assert.equal(formatProgressBar(45), '▓▓▓▓▓░░░░░'); // round(4.5) = 5 filled
-});
-
-test('formatPct', () => {
-  // given / when / then — no color <40%, bright magenta 40-79%, red + "COMPACT!" at 80%+
-  assert.equal(formatPct(0), '0%');
-  assert.equal(formatPct(39), '39%');
-  assert.equal(formatPct(40), '\x1b[95m40%\x1b[0m');
-  assert.equal(formatPct(79), '\x1b[95m79%\x1b[0m');
-  assert.equal(formatPct(80), '\x1b[31m80% COMPACT!\x1b[0m');
-  assert.equal(formatPct(100), '\x1b[31m100% COMPACT!\x1b[0m');
 });
 
 test('formatPrice', () => {
@@ -470,14 +451,14 @@ test('buildStatusLine', async t => {
     // given / when
     const line = buildStatusLine({
       tokens: 1500, queue: { count: 0, oldestAgeMs: 0 }, recentError: false,
-      modelName: 'Claude Sonnet 5', contextPct: 10,
+      modelName: 'Claude Sonnet 5', contextTokens: 182000,
       version: '1.2.3', inputTokens: 100, outputTokens: 20, priceCents: 250,
     });
 
     // then
     assert.equal(
       line,
-      'Claude Sonnet 5 · 1.5k token · \x1b[34m●\x1b[0m synced · context window: ▓░░░░░░░░░ 10% \n'
+      'Claude Sonnet 5 · 1.5k token · \x1b[34m●\x1b[0m synced · context: 182.0k \n'
       + 'tokendashboard-plugin v1.2.3 · 100 ↑ / 20 ↓ · $2.50',
     );
   });
@@ -486,14 +467,14 @@ test('buildStatusLine', async t => {
     // given / when
     const line = buildStatusLine({
       tokens: 500, queue: { count: 3, oldestAgeMs: 60000 }, recentError: false,
-      modelName: 'Claude Sonnet 5', contextPct: 65,
+      modelName: 'Claude Sonnet 5', contextTokens: 45000,
       version: '1.2.3', inputTokens: 100, outputTokens: 20, priceCents: 250,
     });
 
     // then
     assert.equal(
       line,
-      'Claude Sonnet 5 · 500 token · \x1b[0m●\x1b[0m 3 queued · context window: ▓▓▓▓▓▓▓░░░ \x1b[95m65%\x1b[0m \n'
+      'Claude Sonnet 5 · 500 token · \x1b[0m●\x1b[0m 3 queued · context: 45.0k \n'
       + 'tokendashboard-plugin v1.2.3 · 100 ↑ / 20 ↓ · $2.50',
     );
   });
@@ -505,14 +486,14 @@ test('buildStatusLine', async t => {
     // when
     const line = buildStatusLine({
       tokens: 500, queue: { count: 12, oldestAgeMs: twoDaysMs }, recentError: false,
-      modelName: 'Claude Sonnet 5', contextPct: 85,
+      modelName: 'Claude Sonnet 5', contextTokens: 950000,
       version: '1.2.3', inputTokens: 100, outputTokens: 20, priceCents: 250,
     });
 
     // then
     assert.equal(
       line,
-      'Claude Sonnet 5 · 500 token · \x1b[31m●\x1b[0m 12 queued, 2d · context window: ▓▓▓▓▓▓▓▓▓░ \x1b[31m85% COMPACT!\x1b[0m \n'
+      'Claude Sonnet 5 · 500 token · \x1b[31m●\x1b[0m 12 queued, 2d · context: 950.0k \n'
       + 'tokendashboard-plugin v1.2.3 · 100 ↑ / 20 ↓ · $2.50',
     );
   });
@@ -521,14 +502,14 @@ test('buildStatusLine', async t => {
     // given / when
     const line = buildStatusLine({
       tokens: 500, queue: { count: 2, oldestAgeMs: 1000 }, recentError: true,
-      modelName: 'Claude Sonnet 5', contextPct: 0,
+      modelName: 'Claude Sonnet 5', contextTokens: 0,
       version: '1.2.3', inputTokens: 100, outputTokens: 20, priceCents: 250,
     });
 
     // then
     assert.equal(
       line,
-      'Claude Sonnet 5 · 500 token · \x1b[31m●\x1b[0m 2 queued, 1h · context window: ░░░░░░░░░░ 0% \n'
+      'Claude Sonnet 5 · 500 token · \x1b[31m●\x1b[0m 2 queued, 1h · context: 0 \n'
       + 'tokendashboard-plugin v1.2.3 · 100 ↑ / 20 ↓ · $2.50',
     );
   });
@@ -537,54 +518,42 @@ test('buildStatusLine', async t => {
     // given / when
     const line = buildStatusLine({
       tokens: 500, queue: { count: 0, oldestAgeMs: 0 }, recentError: true,
-      modelName: formatModelName(undefined), contextPct: normalizeUsedPct(undefined),
+      modelName: formatModelName(undefined), contextTokens: contextTokensOf(undefined),
       version: '1.2.3', inputTokens: 100, outputTokens: 20, priceCents: 250,
     });
 
     // then
     assert.equal(
       line,
-      'Unknown model · 500 token · \x1b[34m●\x1b[0m synced · context window: ░░░░░░░░░░ 0% \n'
+      'Unknown model · 500 token · \x1b[34m●\x1b[0m synced \n' // no context figure, no segment
       + 'tokendashboard-plugin v1.2.3 · 100 ↑ / 20 ↓ · $2.50',
     );
   });
 
-  await t.test('pct display gets no "COMPACT!" suffix below 80%', () => {
-    // given / when
+  await t.test('context figure is absolute and uncoloured, however full the window', () => {
+    // given / when — no share and no colour: the autocompact size differs per session
     const line = buildStatusLine({
       tokens: 0, queue: { count: 0, oldestAgeMs: 0 }, recentError: false,
-      modelName: 'Claude Sonnet 5', contextPct: 79,
+      modelName: 'Claude Sonnet 5', contextTokens: 1200000,
       version: '1.2.3', inputTokens: 0, outputTokens: 0, priceCents: 0,
     });
 
     // then — matched on the first line only; the price line always follows
-    assert.match(line, /79%\x1b\[0m \n/);
-  });
-
-  await t.test('pct display gets "COMPACT!" suffix at 80%+', () => {
-    // given / when
-    const line = buildStatusLine({
-      tokens: 0, queue: { count: 0, oldestAgeMs: 0 }, recentError: false,
-      modelName: 'Claude Sonnet 5', contextPct: 80,
-      version: '1.2.3', inputTokens: 0, outputTokens: 0, priceCents: 0,
-    });
-
-    // then
-    assert.match(line, /80% COMPACT!\x1b\[0m \n/);
+    assert.match(line, / · context: 1\.2M \n/);
   });
 
   await t.test('incomplete total (subagents ran) is marked as a lower bound, not a plain number', () => {
     // given / when
     const line = buildStatusLine({
       tokens: 1500, incomplete: true, queue: { count: 0, oldestAgeMs: 0 }, recentError: false,
-      modelName: 'Claude Sonnet 5', contextPct: 10,
+      modelName: 'Claude Sonnet 5', contextTokens: 182000,
       version: '1.2.3', inputTokens: 100, outputTokens: 20, priceCents: 250,
     });
 
     // then — the ≥ lower-bound marker also carries onto the second line's token/price figures
     assert.equal(
       line,
-      'Claude Sonnet 5 · ≥1.5k token · \x1b[34m●\x1b[0m synced · context window: ▓░░░░░░░░░ 10% \n'
+      'Claude Sonnet 5 · ≥1.5k token · \x1b[34m●\x1b[0m synced · context: 182.0k \n'
       + 'tokendashboard-plugin v1.2.3 · ≥ 100 ↑ / ≥ 20 ↓ · ≥ $2.50',
     );
   });
@@ -605,7 +574,7 @@ test('main() reads stdin JSON and writes the status line to stdout', () => {
     assert.equal(result.status, 0);
     assert.equal(
       result.stdout,
-      'Unknown model · 120 token · \x1b[34m●\x1b[0m synced · context window: ░░░░░░░░░░ 0% \n'
+      'Unknown model · 120 token · \x1b[34m●\x1b[0m synced \n' // no context_window in stdin, no segment
       + 'tokendashboard-plugin vunknown · 100 ↑ / 20 ↓ · $0.00',
     );
   } finally {
@@ -623,7 +592,7 @@ test('main() reads model and context_window fields from stdin', () => {
       session_id: 's1',
       transcript_path: transcriptPath,
       model: { display_name: 'Claude Sonnet 5 (1M context)' },
-      context_window: { used_percentage: 65 },
+      context_window: { total_input_tokens: 182000, used_percentage: 65 },
     });
 
     // when
@@ -633,7 +602,7 @@ test('main() reads model and context_window fields from stdin', () => {
     assert.equal(result.status, 0);
     assert.equal(
       result.stdout,
-      'Claude Sonnet 5 · 0 token · \x1b[34m●\x1b[0m synced · context window: ▓▓▓▓▓▓▓░░░ \x1b[95m65%\x1b[0m \n'
+      'Claude Sonnet 5 · 0 token · \x1b[34m●\x1b[0m synced · context: 182.0k \n'
       + 'tokendashboard-plugin vunknown · 0 ↑ / 0 ↓ · $0.00',
     );
   } finally {

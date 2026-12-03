@@ -57,7 +57,7 @@ npx --allow-git=all git+https://github.com/neuland/tokendashboard-plugin-claude.
 Installs a `statusLine` command that renders two lines:
 
 ```
-Sonnet 5 · 12.3k token · ● synced · context window: ▓▓▓▓░░░░░░ 42%
+Sonnet 5 · 12.3k token · ● synced · context: 182.0k
 tokendashboard-plugin v0.8.0 · 4.1k ↑ / 890 ↓ · $0.03  
 ```
 
@@ -68,7 +68,7 @@ Arrows follow the network RX/TX convention: ↑ = sent (input tokens, uploaded t
 | Model name             | Current model, context-window suffix stripped                                                                                                                                                   |
 | Token count            | Running total for the current session (approximation, deduped by message id — not the billing-accurate figure sent to the backend)                                                              |
 | Sync dot               | ● blue = queue empty and synced; dimmed = entries queued, waiting for next flush; ● red = sending is failing (recent error with a nonempty queue), or the oldest queued entry is older than 24h |
-| Context window bar + % | Uncolored progress bar; the percentage itself turns yellow at 40%+ and red at 80%+ (with a `COMPACT!` suffix)                                                                                   |
+| Context                | Tokens in the context window right now (Claude Code's `total_input_tokens`), absolute — the autocompact size differs per session, so a share would not compare; left out before the first response |
 
 | Segment (line 2)   | Meaning                                                                                                                                                                                                      |
 |--------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

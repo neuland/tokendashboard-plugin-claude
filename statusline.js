@@ -254,28 +254,17 @@ function formatModelName(displayName) {
   return displayName.replace(/ *\((1M|200K) context\)/, '');
 }
 
-// Claude Code sends used_percentage as a number 0-100; guard against missing/non-numeric.
-function normalizeUsedPct(usedPercentage) {
-  const n = Number(usedPercentage);
-  if (!Number.isFinite(n)) {
-    return 0;
-  }
-  return Math.min(100, Math.max(0, Math.round(n)));
+// The tokens in the context window right now: Claude Code's total_input_tokens, the last
+// API call's input plus cache reads and writes. An absolute figure, not used_percentage: the
+// autocompact size is set per session (/autocompact) and is not in the payload, so a share of
+// the model's window would mean something different in every session. null before the first
+// response or from a Claude Code without the field — the segment is then left out.
+function contextTokensOf(contextWindow) {
+  const n = contextWindow?.total_input_tokens;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 // --- Formatting ---
-
-function formatProgressBar(pct) {
-  const filled = Math.round(pct / 10);
-  return `${'▓'.repeat(filled)}${'░'.repeat(10 - filled)}`;
-}
-
-function formatPct(pct) {
-  const color = pct >= 80 ? '\x1b[31m' : pct >= 40 ? '\x1b[95m' : ''; // red/bright magenta/none
-  const reset = color ? '\x1b[0m' : '';
-  const text = pct >= 80 ? `${pct}% COMPACT!` : `${pct}%`;
-  return `${color}${text}${reset}`;
-}
 
 // ANSI-colored ●
 function dot(color) {
@@ -307,7 +296,7 @@ function formatAge(ms) {
 }
 
 function buildStatusLine({
-  tokens, incomplete, queue, recentError, modelName, contextPct,
+  tokens, incomplete, queue, recentError, modelName, contextTokens = null,
   version, inputTokens, outputTokens, priceCents,
 }) {
   const tok = `${incomplete ? '≥' : ''}${formatTokens(tokens)} token`;
@@ -321,8 +310,7 @@ function buildStatusLine({
     syncSegment = `${tok} · ${dot('blue')} synced`;
   }
 
-  const bar = formatProgressBar(contextPct);
-  const pctDisplay = formatPct(contextPct);
+  const contextSegment = contextTokens === null ? '' : ` · context: ${formatTokens(contextTokens)}`;
 
   // Arrows follow the network RX/TX convention: ↑ = sent (input tokens, uploaded to the
   // API), ↓ = received (output tokens, downloaded from the API)
@@ -331,7 +319,7 @@ function buildStatusLine({
     + `${marker}${formatTokens(inputTokens)} ↑ / ${marker}${formatTokens(outputTokens)} ↓ · `
     + `${marker}${formatPrice(priceCents)}`;
 
-  return `${modelName} · ${syncSegment} · context window: ${bar} ${pctDisplay} \n${priceLine}`;
+  return `${modelName} · ${syncSegment}${contextSegment} \n${priceLine}`;
 }
 
 // --- Main ---
@@ -355,10 +343,10 @@ async function main() {
   const queue = getQueueStatus(QUEUE_DIR, now);
   const recentError = hasRecentError(LOG_PATH, now, ERROR_RECENCY_MS);
   const modelName = formatModelName(input.model?.display_name);
-  const contextPct = normalizeUsedPct(input.context_window?.used_percentage);
+  const contextTokens = contextTokensOf(input.context_window);
   const version = readPluginVersion();
   process.stdout.write(buildStatusLine({
-    tokens, incomplete, queue, recentError, modelName, contextPct,
+    tokens, incomplete, queue, recentError, modelName, contextTokens,
     version, inputTokens, outputTokens, priceCents,
   }));
 }
@@ -376,9 +364,7 @@ module.exports = {
   formatTokens,
   formatAge,
   formatModelName,
-  normalizeUsedPct,
-  formatProgressBar,
-  formatPct,
+  contextTokensOf,
   formatPrice,
   dot,
   buildStatusLine,
